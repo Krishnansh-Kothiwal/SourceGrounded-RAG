@@ -112,7 +112,7 @@ Documents (PDF / TXT / Markdown)
 
 ```bash
 # 1. Clone the repository
-git clone https://github.com/YOUR_USERNAME/SourceGrounded-RAG.git
+git clone https://github.com/Krishnansh-Kothiwal/SourceGrounded-RAG.git
 cd SourceGrounded-RAG
 
 # 2. Create a virtual environment (recommended)
@@ -159,7 +159,7 @@ SourceGrounded-RAG/
 │   └── chunker.py            # Token-aware recursive chunker (tiktoken)
 │
 ├── retrieval/
-│   ├── embedder.py           # HF Inference API wrapper (all-MiniLM-L6-v2)
+│   ├── embedder.py           # HF Inference API wrapper with batching and retry
 │   ├── vector_store.py       # Qdrant operations with full chunk metadata
 │   ├── bm25_store.py         # BM25 index — built at ingestion, singleton
 │   ├── hybrid.py             # Reciprocal Rank Fusion merger
@@ -168,6 +168,9 @@ SourceGrounded-RAG/
 ├── generation/
 │   └── generator.py          # Grounded prompting, refusal logic
 │
+├── legacy/                   # Unused original single-file prototypes (not imported)
+├── tests/
+│   └── test_fixes.py         # Focused tests: confidence logic, retry, atomicity
 ├── requirements.txt
 ├── .env.example              # All configurable parameters with explanations
 └── README.md
@@ -191,10 +194,26 @@ SourceGrounded-RAG/
 | `GENERATION_MODEL` | `gemini-3.1-flash-lite` | Gemini model for generation |
 | `QDRANT_MODE` | `memory` | `memory` or `disk` |
 | `QDRANT_PATH` | `./qdrant_data` | Disk path (only when `QDRANT_MODE=disk`) |
+| `EMBED_BATCH_SIZE` | `64` | HF API batch size for embedding calls |
 
 
+---
 
+## 🔄 Retrieval Pipeline
 
+```
+Vector Search → BM25 → Fusion/RRF → Reranking → Confidence Gate → Generation
+```
+
+> **Important:** Vector similarity, BM25, RRF, and reranker scores have different numerical meanings and must not be compared against the same threshold.
+>
+> - **Vector similarity** (Qdrant cosine, 0–1): used for the confidence gate.
+> - **BM25 score** (0–∞): term-frequency weighted; scale depends on corpus size.
+> - **RRF score** (0–0.033 for k=60): rank-position only, not a similarity measure.
+> - **Reranker score** (logits, −10 to +10): cross-encoder raw output, not a probability.
+>
+> Only vector similarity is compared against `MIN_RETRIEVAL_SCORE`. Summary queries
+> bypass the threshold but still require at least one retrieved chunk.
 
 ---
 

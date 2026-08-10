@@ -1,4 +1,5 @@
 import os
+import html as _html
 import tempfile
 import streamlit as st
 from pathlib import Path
@@ -23,7 +24,7 @@ if not os.getenv("GEMINI_API_KEY"):
     st.stop()
 
 # Import after env checks so clients initialize with valid keys.
-from rag_pipeline import ingest_document, ask
+from rag_pipeline import ingest_document, ingest_documents, ask
 from retrieval.reranker import ENABLE_RERANKER
 
 # ── Page config ──────────────────────────────────────────────────────────────
@@ -264,6 +265,8 @@ if "answer" not in st.session_state:
     st.session_state.answer = None
 if "sources" not in st.session_state:
     st.session_state.sources = []
+if "obs" not in st.session_state:
+    st.session_state.obs = None
 
 
 # ── Sidebar ───────────────────────────────────────────────────────────────────
@@ -358,31 +361,36 @@ with st.container():
 
     if st.button("Process & Index", disabled=not uploaded_files):
         with st.spinner("Indexing documents..."):
-            total = len(uploaded_files)
-            new_docs = []
-            
-            for i, uploaded_file in enumerate(uploaded_files):
-                ext = Path(uploaded_file.name).suffix
-                with tempfile.NamedTemporaryFile(delete=False, suffix=ext) as tmp:
-                    tmp.write(uploaded_file.getbuffer())
-                    tmp_path = tmp.name
+            tmp_pairs: list[tuple[str, str]] = []
+            tmp_paths: list[str] = []
+            try:
+                # Write all uploads to temp files first.
+                for uploaded_file in uploaded_files:
+                    ext = Path(uploaded_file.name).suffix
+                    with tempfile.NamedTemporaryFile(delete=False, suffix=ext) as tmp:
+                        tmp.write(uploaded_file.getbuffer())
+                        tmp_paths.append(tmp.name)
+                        tmp_pairs.append((tmp.name, uploaded_file.name))
 
-                try:
-                    # reset=True only for the first document to clear old indexes.
-                    count = ingest_document(
-                        tmp_path,
-                        source_name=uploaded_file.name,
-                        reset=(i == 0),
-                    )
-                    new_docs.append({"name": uploaded_file.name, "chunks": count})
-                except Exception as e:
-                    st.error(f"Error processing {uploaded_file.name}: {e}")
-                finally:
-                    os.unlink(tmp_path)
-            
-            if new_docs:
+                # Phase 1 (build) + Phase 2 (commit) happen inside ingest_documents.
+                # If any file fails to embed, the old indexes are left untouched.
+                counts = ingest_documents(tmp_pairs)
+                new_docs = [
+                    {"name": name, "chunks": count}
+                    for (_, name), count in zip(tmp_pairs, counts)
+                ]
                 st.session_state.documents = new_docs
-                st.rerun()
+            except Exception as e:
+                st.error(f"Error during indexing: {e}")
+            finally:
+                for p in tmp_paths:
+                    try:
+                        os.unlink(p)
+                    except OSError:
+                        pass
+
+        if st.session_state.documents:
+            st.rerun()
 
     if uploaded_files:
         st.markdown(f"""
@@ -417,6 +425,7 @@ with st.container():
         if st.button("Clear", disabled=not st.session_state.answer) if st.session_state.answer else False:
             st.session_state.answer = None
             st.session_state.sources = []
+            st.session_state.obs = None
             st.rerun()
 
     status_bar(docs_loaded, enable_reranker, bool(docs_loaded and query))
@@ -427,26 +436,19 @@ with st.container():
 if run and query:
     with st.spinner("Generating answer..."):
         try:
-            result = ask(query.strip(), top_k=top_k)
-            
-            if result.get("refused"):
-                st.session_state.answer = f"⚠️ {result['answer']}\n\n**Reason:** {result.get('refusal_reason', '')}"
-            else:
-                st.session_state.answer = result["answer"]
-                
-            st.session_state.sources = [
-                {
-                    "source": c.get("source", "Unknown"), 
-                    "page": c.get("page") or "N/A", 
-                    "excerpt": c.get("text", "")
-                } 
-                for c in result.get("chunks", [])
-            ]
+            answer, sources, diagnostics = ask(query.strip(), top_k=top_k)
+            st.session_state.answer = answer
+            st.session_state.sources = sources
+            st.session_state.obs = diagnostics
         except Exception as e:
             st.error(f"❌ Pipeline error: {e}")
             st.session_state.answer = None
+            st.session_state.obs = None
 
 if st.session_state.answer:
+    obs = st.session_state.obs or {}
+    refused = obs.get("refused", False)
+
     st.markdown("""
     <div style="border-top:1px solid #1A1A1A;margin-top:1.5rem;padding-top:1.5rem;">
         <div style="font-family:'DM Mono',monospace;font-size:13px;color:#FFFFFF;
@@ -454,23 +456,96 @@ if st.session_state.answer:
     </div>
     """, unsafe_allow_html=True)
 
+    # Escape LLM output before inserting into raw HTML.
+    safe_answer = _html.escape(st.session_state.answer)
+    answer_label = "⚠️ Refused" if refused else ""
     st.markdown(f"""
     <div style="font-family:'Syne',sans-serif;font-size:22px;color:#FFFFFF;
-                line-height:1.7;padding:1rem;background:#111;border:1px solid #1E1E1E;border-radius:2px;">
-        {st.session_state.answer}
+                line-height:1.7;padding:1rem;background:#111;border:1px solid #1E1E1E;border-radius:2px;white-space:pre-wrap;">
+        {safe_answer}
     </div>
     """, unsafe_allow_html=True)
 
-    if st.session_state.sources:
+    # Sources (from diagnostics)
+    chunks = obs.get("chunks", [])
+    sources_for_display = [
+        {
+            "source": c.get("source", "Unknown"),
+            "page": c.get("page") or "N/A",
+            "excerpt": c.get("text", ""),
+        }
+        for c in chunks
+    ]
+    if sources_for_display:
         st.markdown("""
         <div style="margin-top:1rem;">
             <div style="font-family:'DM Mono',monospace;font-size:13px;color:#FFFFFF;
                         letter-spacing:0.15em;text-transform:uppercase;margin-bottom:0.5rem;">Sources</div>
         </div>
         """, unsafe_allow_html=True)
-        for s in st.session_state.sources:
+        for s in sources_for_display:
             with st.expander(f"{s['source']} — p.{s['page']}"):
-                st.markdown(f'<div style="font-family:\'DM Mono\',monospace;font-size:18px;color:#FFFFFF;">{s["excerpt"]}</div>', unsafe_allow_html=True)
+                # Escape retrieved text before injecting into raw HTML.
+                safe_excerpt = _html.escape(str(s["excerpt"]))
+                st.markdown(
+                    f'<div style="font-family:\'DM Mono\',monospace;font-size:18px;color:#FFFFFF;">'
+                    f'{safe_excerpt}</div>',
+                    unsafe_allow_html=True,
+                )
+
+# ── Observability panel ─────────────────────────────────────────────
+if st.session_state.obs:
+    obs = st.session_state.obs
+    with st.expander("🔬 Observability"):
+        # ─ Summary metrics
+        col1, col2, col3, col4 = st.columns(4)
+        with col1:
+            st.metric("Retrieval", f"{obs.get('retrieval_ms', 0):.1f} ms")
+            st.metric("Vector hits", obs.get("vector_hits", 0))
+        with col2:
+            st.metric("BM25 hits", obs.get("bm25_hits", 0))
+            st.metric("Best vector sim", f"{obs.get('best_vector_score', 0.0):.4f}")
+        with col3:
+            st.metric("Summary query", "✓" if obs.get("is_summary") else "–")
+            st.metric("Refused", "❌ Yes" if obs.get("refused") else "✅ No")
+        with col4:
+            refusal_reason = obs.get("refusal_reason") or "—"
+            st.metric("Refusal reason", " ")
+            st.caption(refusal_reason)
+
+        # ─ Chunk score table
+        chunks = obs.get("chunks", [])
+        if chunks:
+            import pandas as pd
+            rows = []
+            for rank, c in enumerate(chunks, start=1):
+                rows.append({
+                    "rank":           rank,
+                    "source":         c.get("source", ""),
+                    "chunk_index":    c.get("chunk_index"),
+                    "vector_score":   c.get("vector_score"),
+                    "bm25_score":     c.get("bm25_score"),
+                    "rrf_score":      c.get("rrf_score"),
+                    "reranker_score": c.get("reranker_score"),
+                })
+            st.markdown(
+                '<div style="font-family:\'DM Mono\',monospace;font-size:13px;'
+                'color:#FFFFFF;letter-spacing:0.1em;text-transform:uppercase;'
+                'margin:0.75rem 0 0.25rem;">Chunk scores</div>',
+                unsafe_allow_html=True,
+            )
+            st.dataframe(pd.DataFrame(rows), use_container_width=True)
+
+        # ─ Context block
+        context = obs.get("context_block", "")
+        if context:
+            st.markdown(
+                '<div style="font-family:\'DM Mono\',monospace;font-size:13px;'
+                'color:#FFFFFF;letter-spacing:0.1em;text-transform:uppercase;'
+                'margin:0.75rem 0 0.25rem;">Context sent to Gemini</div>',
+                unsafe_allow_html=True,
+            )
+            st.code(context, language="")
 
 
 # ── Footer ────────────────────────────────────────────────────────────────────

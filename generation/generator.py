@@ -5,32 +5,31 @@ Wraps Gemini generation with:
   - Source-grounded prompting: LLM is instructed to cite retrieved chunks inline.
   - Refusal logic: returns a standard refusal when retrieval confidence is low.
 
-Refusal thresholds (configurable via .env):
-  MIN_RETRIEVAL_SCORE  — minimum vector_score of the top result (default: 0.30)
-                         Uses cosine similarity (0–1 range). Falls back to
-                         rrf_score if vector_score is unavailable.
-  MIN_CHUNKS_REQUIRED  — minimum number of retrieved chunks (default: 2)
+Confidence is derived solely from the top vector similarity (cosine, 0–1 range)
+returned by Qdrant. BM25, RRF, and reranker scores live in different numerical
+ranges and must never be compared against MIN_RETRIEVAL_SCORE.
 
-IMPORTANT — score semantics:
-  Refusal uses vector_score (cosine similarity, 0–1) or rrf_score.
-  It does NOT use reranker_score. Cross-encoder scores are raw logits (≈ -10
-  to +10) with no meaningful threshold in the 0–1 cosine similarity range.
+Refusal thresholds (configurable via .env):
+  MIN_RETRIEVAL_SCORE  — minimum Qdrant cosine similarity of the top result
+                         (default: 0.30). Only applied to non-summary queries.
+  MIN_CHUNKS_REQUIRED  — kept for backward compat; refusal now triggers when
+                         no chunks are retrieved at all regardless of this.
+
+Summary queries (is_summary=True) bypass the score threshold but still require
+at least one retrieved chunk to attempt generation.
 """
 
 import os
 from google import genai
-from google.genai import types
+from google.genai import errors, types
 from dotenv import load_dotenv
 
 load_dotenv()
 
-GENERATION_MODEL: str = os.getenv("GENERATION_MODEL", "gemini-3.1-flash-lite")
+GENERATION_MODEL: str = os.getenv("GENERATION_MODEL", "gemini-2.0-flash-lite")
 MIN_RETRIEVAL_SCORE: float = float(os.getenv("MIN_RETRIEVAL_SCORE", "0.30"))
-MIN_CHUNKS_REQUIRED: int = int(os.getenv("MIN_CHUNKS_REQUIRED", "2"))
 
-REFUSAL_MESSAGE = (
-    "I cannot answer this reliably from the retrieved documents."
-)
+REFUSAL_MESSAGE = "I cannot answer this reliably from the retrieved documents."
 
 SYSTEM_INSTRUCTION = (
     "You are a precise document analyst. Answer questions using ONLY the context "
@@ -43,37 +42,41 @@ SYSTEM_INSTRUCTION = (
 _client = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
 
 
-def _should_refuse(chunks: list[dict]) -> tuple[bool, str]:
+def _should_refuse(
+    chunks: list[dict],
+    best_vector_score: float,
+    is_summary: bool = False,
+) -> tuple[bool, str]:
     """
-    Decide whether to refuse answering based on retrieval quality.
+    Decide whether to refuse answering.
 
-    Checks (in order):
-      1. Too few chunks retrieved (< MIN_CHUNKS_REQUIRED)
-      2. Top chunk's vector_score below MIN_RETRIEVAL_SCORE
+    Rules (applied in order):
+      1. No chunks at all → always refuse. Summary queries are not exempt.
+      2. Summary query   → bypass the score threshold.
+      3. best_vector_score < MIN_RETRIEVAL_SCORE → refuse.
 
-    Score selection logic:
-      - Prefers vector_score (cosine similarity, 0–1 range from Qdrant).
-      - Falls back to rrf_score if vector_score is missing (e.g. chunk only
-        appeared in BM25 results).
-      - Never uses reranker_score — cross-encoder logits are incomparable
-        to a cosine similarity threshold.
+    Args:
+        chunks:            Retrieved chunks passed to the LLM.
+        best_vector_score: Qdrant cosine similarity of the top-ranked result
+                           (0.0 is valid — do NOT treat as missing).
+        is_summary:        True when the query was detected as a summary request.
 
     Returns:
         (should_refuse: bool, reason: str)
     """
-    if len(chunks) < MIN_CHUNKS_REQUIRED:
-        return True, (
-            f"Only {len(chunks)} chunk(s) retrieved "
-            f"(minimum required: {MIN_CHUNKS_REQUIRED})"
-        )
+    if not chunks:
+        return True, "No document context was retrieved."
 
-    top = chunks[0]
-    score = top.get("vector_score") or top.get("rrf_score") or 0.0
+    if is_summary:
+        # Summary queries retrieve a wider chunk set; a low per-chunk cosine
+        # score does not mean the document is irrelevant to the query.
+        return False, ""
 
-    if score < MIN_RETRIEVAL_SCORE:
-        return True, (
-            f"Top retrieval score {score:.3f} is below the confidence "
-            f"threshold {MIN_RETRIEVAL_SCORE}"
+    if best_vector_score < MIN_RETRIEVAL_SCORE:
+        return (
+            True,
+            f"Top vector similarity {best_vector_score:.3f} is below the "
+            f"confidence threshold {MIN_RETRIEVAL_SCORE:.3f}.",
         )
 
     return False, ""
@@ -91,20 +94,27 @@ def _format_context_block(chunks: list[dict]) -> str:
         source = chunk.get("source", "Unknown")
         page = chunk.get("page")
         citation = (
-            f"[Source: {source}, Page {page}]" if page
-            else f"[Source: {source}]"
+            f"[Source: {source}, Page {page}]" if page else f"[Source: {source}]"
         )
         parts.append(f"--- Chunk {i} {citation} ---\n{chunk['text']}")
     return "\n\n".join(parts)
 
 
-def generate_answer(question: str, chunks: list[dict]) -> dict:
+def generate_answer(
+    question: str,
+    chunks: list[dict],
+    best_vector_score: float,
+    is_summary: bool = False,
+) -> dict:
     """
     Generate a source-grounded answer from retrieved chunks.
 
     Args:
-        question: The user's question.
-        chunks:   Ranked chunk dicts from retrieval or reranking.
+        question:          The user's question.
+        chunks:            Ranked chunk dicts from retrieval or reranking.
+        best_vector_score: Highest Qdrant cosine similarity from vector search.
+                           Passed explicitly — never derived from chunk dicts.
+        is_summary:        True for broad summary / overview queries.
 
     Returns:
         Dict with:
@@ -114,7 +124,7 @@ def generate_answer(question: str, chunks: list[dict]) -> dict:
           context_block   (str):       Exact context string sent to the LLM.
           sources         (list[str]): Unique source document names cited.
     """
-    should_refuse, reason = _should_refuse(chunks)
+    should_refuse, reason = _should_refuse(chunks, best_vector_score, is_summary)
 
     if should_refuse:
         return {
@@ -133,23 +143,38 @@ def generate_answer(question: str, chunks: list[dict]) -> dict:
         "Answer (cite each claim with [Source: ...] inline):"
     )
 
-    response = _client.models.generate_content(
-        model=GENERATION_MODEL,
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            system_instruction=SYSTEM_INSTRUCTION,
-            temperature=0.1,        # Low temperature for factual, grounded answers.
-            max_output_tokens=1024,
-        ),
-    )
+    try:
+        response = _client.models.generate_content(
+            model=GENERATION_MODEL,
+            contents=prompt,
+            config=types.GenerateContentConfig(
+                system_instruction=SYSTEM_INSTRUCTION,
+                temperature=0.1,        # Low temperature for factual, grounded answers.
+                max_output_tokens=1024,
+            ),
+        )
+    except errors.ClientError as exc:
+        raise RuntimeError(f"Gemini request failed: {exc}") from exc
+    except errors.ServerError as exc:
+        raise RuntimeError(f"Gemini service error: {exc}") from exc
+    except errors.APIError as exc:
+        raise RuntimeError(f"Gemini API error: {exc}") from exc
+
+    answer_text = response.text
+    if not answer_text or not answer_text.strip():
+        raise RuntimeError(
+            "Gemini returned an empty response. This may be due to a safety filter "
+            "or a model error. Try rephrasing your question."
+        )
 
     sources = list({
         f"{c['source']} (Page {c['page']})" if c.get("page") else c.get("source")
-        for c in chunks if c.get("source")
+        for c in chunks
+        if c.get("source")
     })
 
     return {
-        "answer":         response.text.strip(),
+        "answer":         answer_text.strip(),
         "refused":        False,
         "refusal_reason": "",
         "context_block":  context_block,
